@@ -167,6 +167,10 @@ resource "aws_ecs_task_definition" "backend" {
           value = "production"
         },
         {
+          name  = "CORS_ORIGINS"
+          value = var.frontend_origin
+        },
+        {
           name  = "PORT"
           value = "5000"
         },

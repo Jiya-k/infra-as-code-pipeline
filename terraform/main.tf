@@ -22,7 +22,7 @@ module "compute" {
 
   # Container image tags
   frontend_image = "v1"
-  backend_image  = "v1"
+  backend_image  = "v4"
 
   # Network and security
   app_subnet_ids             = module.networking.app_subnet_ids
@@ -49,6 +49,8 @@ module "compute" {
 
   # Application secret
   application_secret_arn = var.application_secret_arn
+
+  frontend_origin = "http://${module.load_balancer.alb_dns_name}"
 
   aws_region = "ap-south-1"
 }

@@ -116,7 +116,7 @@ class ProductionConfig(BaseConfig):
             "SQLALCHEMY_DATABASE_URI", ""
         )
 
-        if database_uri.startswith("sqlite"):
+        if database_uri.drivername.startswith("sqlite"):
             raise RuntimeError(
                 "Production must use PostgreSQL, not SQLite"
             )
