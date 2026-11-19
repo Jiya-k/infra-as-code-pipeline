@@ -1,4 +1,4 @@
-﻿name: Zero-Touch Deployments CI
+﻿name: Zero-Touch Deployments CI-CD
 
 on:
   push:
@@ -44,7 +44,6 @@ jobs:
   frontend-build:
     name: Frontend Build
     runs-on: ubuntu-latest
-
     defaults:
       run:
         working-directory: frontend
@@ -89,3 +88,141 @@ jobs:
 
       - name: Validate Terraform configuration
         run: terraform -chdir=terraform validate
+
+  deploy-dev:
+    name: Build, Push and Deploy to AWS ECS
+    runs-on: ubuntu-latest
+
+    needs:
+      - backend-tests
+      - frontend-build
+      - terraform-validation
+
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+
+    permissions:
+      contents: read
+      id-token: write
+
+    env:
+      AWS_REGION: ap-south-1
+      AWS_ACCOUNT_ID: "628270103512"
+      ECS_CLUSTER: zero-touch-dev-cluster
+      BACKEND_REPOSITORY: zero-touch-dev-backend
+      FRONTEND_REPOSITORY: zero-touch-dev-frontend
+      BACKEND_SERVICE: zero-touch-dev-backend
+      FRONTEND_SERVICE: zero-touch-dev-frontend
+      BACKEND_TASK_FAMILY: zero-touch-dev-backend
+      FRONTEND_TASK_FAMILY: zero-touch-dev-frontend
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials using GitHub OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::628270103512:role/ZeroTouch-GitHubActions-Deploy
+          aws-region: ap-south-1
+
+      - name: Login to Amazon ECR
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build and push backend image
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build \
+            -t "$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$BACKEND_REPOSITORY:$IMAGE_TAG" \
+            ./backend
+
+          docker push \
+            "$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$BACKEND_REPOSITORY:$IMAGE_TAG"
+
+      - name: Build and push frontend image
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          docker build \
+            --build-arg VITE_API_BASE_URL=/api/v1 \
+            -t "$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$FRONTEND_REPOSITORY:$IMAGE_TAG" \
+            ./frontend
+
+          docker push \
+            "$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$FRONTEND_REPOSITORY:$IMAGE_TAG"
+
+      - name: Retrieve current backend task definition
+        run: |
+          aws ecs describe-task-definition \
+            --task-definition "$BACKEND_TASK_FAMILY" \
+            --query taskDefinition \
+            --output json > backend-task-definition.json
+
+          jq 'del(
+            .taskDefinitionArn,
+            .revision,
+            .status,
+            .requiresAttributes,
+            .compatibilities,
+            .registeredAt,
+            .registeredBy,
+            .deregisteredAt
+          )' backend-task-definition.json > backend-task-definition-clean.json
+
+      - name: Update backend image in task definition
+        id: backend-task
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: backend-task-definition-clean.json
+          container-name: backend
+          image: ${{ env.AWS_ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com/${{ env.BACKEND_REPOSITORY }}:${{ github.sha }}
+
+      - name: Deploy backend to ECS
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.backend-task.outputs.task-definition }}
+          service: zero-touch-dev-backend
+          cluster: zero-touch-dev-cluster
+          wait-for-service-stability: true
+
+      - name: Retrieve current frontend task definition
+        run: |
+          aws ecs describe-task-definition \
+            --task-definition "$FRONTEND_TASK_FAMILY" \
+            --query taskDefinition \
+            --output json > frontend-task-definition.json
+
+          jq 'del(
+            .taskDefinitionArn,
+            .revision,
+            .status,
+            .requiresAttributes,
+            .compatibilities,
+            .registeredAt,
+            .registeredBy,
+            .deregisteredAt
+          )' frontend-task-definition.json > frontend-task-definition-clean.json
+
+      - name: Update frontend image in task definition
+        id: frontend-task
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: frontend-task-definition-clean.json
+          container-name: frontend
+          image: ${{ env.AWS_ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com/${{ env.FRONTEND_REPOSITORY }}:${{ github.sha }}
+
+      - name: Deploy frontend to ECS
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
+        with:
+          task-definition: ${{ steps.frontend-task.outputs.task-definition }}
+          service: zero-touch-dev-frontend
+          cluster: zero-touch-dev-cluster
+          wait-for-service-stability: true
+
+      - name: Verify ECS deployments
+        run: |
+          aws ecs describe-services \
+            --cluster "$ECS_CLUSTER" \
+            --services "$BACKEND_SERVICE" "$FRONTEND_SERVICE" \
+            --query 'services[*].{Name:serviceName,Status:status,Running:runningCount,Desired:desiredCount,TaskDefinition:taskDefinition}' \
+            --output table
