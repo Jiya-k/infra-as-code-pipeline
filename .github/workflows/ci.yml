@@ -4,9 +4,11 @@ on:
   push:
     branches:
       - main
+
   pull_request:
     branches:
       - main
+
   workflow_dispatch:
 
 permissions:
@@ -44,6 +46,7 @@ jobs:
   frontend-build:
     name: Frontend Build
     runs-on: ubuntu-latest
+
     defaults:
       run:
         working-directory: frontend
@@ -100,6 +103,10 @@ jobs:
 
     if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
 
+    concurrency:
+      group: zero-touch-dev-deployment
+      cancel-in-progress: false
+
     permissions:
       contents: read
       id-token: write
@@ -112,18 +119,89 @@ jobs:
       FRONTEND_REPOSITORY: zero-touch-dev-frontend
       BACKEND_SERVICE: zero-touch-dev-backend
       FRONTEND_SERVICE: zero-touch-dev-frontend
-      BACKEND_TASK_FAMILY: zero-touch-dev-backend
-      FRONTEND_TASK_FAMILY: zero-touch-dev-frontend
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Configure AWS credentials using GitHub OIDC
+        id: aws-credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: arn:aws:iam::628270103512:role/ZeroTouch-GitHubActions-Deploy
           aws-region: ap-south-1
+
+      - name: Capture previous ECS task definitions
+        id: previous
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BACKEND_STATUS=$(aws ecs describe-services \
+            --cluster "$ECS_CLUSTER" \
+            --services "$BACKEND_SERVICE" \
+            --region "$AWS_REGION" \
+            --query 'services[0].status' \
+            --output text \
+            --no-cli-pager)
+
+          FRONTEND_STATUS=$(aws ecs describe-services \
+            --cluster "$ECS_CLUSTER" \
+            --services "$FRONTEND_SERVICE" \
+            --region "$AWS_REGION" \
+            --query 'services[0].status' \
+            --output text \
+            --no-cli-pager)
+
+          BACKEND_PREVIOUS=$(aws ecs describe-services \
+            --cluster "$ECS_CLUSTER" \
+            --services "$BACKEND_SERVICE" \
+            --region "$AWS_REGION" \
+            --query 'services[0].taskDefinition' \
+            --output text \
+            --no-cli-pager)
+
+          FRONTEND_PREVIOUS=$(aws ecs describe-services \
+            --cluster "$ECS_CLUSTER" \
+            --services "$FRONTEND_SERVICE" \
+            --region "$AWS_REGION" \
+            --query 'services[0].taskDefinition' \
+            --output text \
+            --no-cli-pager)
+
+          BACKEND_ROLLOUT=$(aws ecs describe-services \
+            --cluster "$ECS_CLUSTER" \
+            --services "$BACKEND_SERVICE" \
+            --region "$AWS_REGION" \
+            --query "services[0].deployments[?status=='PRIMARY'].rolloutState | [0]" \
+            --output text \
+            --no-cli-pager)
+
+          FRONTEND_ROLLOUT=$(aws ecs describe-services \
+            --cluster "$ECS_CLUSTER" \
+            --services "$FRONTEND_SERVICE" \
+            --region "$AWS_REGION" \
+            --query "services[0].deployments[?status=='PRIMARY'].rolloutState | [0]" \
+            --output text \
+            --no-cli-pager)
+
+          if [[ "$BACKEND_STATUS" != "ACTIVE" ||
+                "$FRONTEND_STATUS" != "ACTIVE" ||
+                "$BACKEND_ROLLOUT" != "COMPLETED" ||
+                "$FRONTEND_ROLLOUT" != "COMPLETED" ||
+                "$BACKEND_PREVIOUS" == "None" ||
+                "$FRONTEND_PREVIOUS" == "None" ]]; then
+            echo "ERROR: Existing ECS deployments are not stable."
+            echo "Backend: $BACKEND_STATUS / $BACKEND_ROLLOUT"
+            echo "Frontend: $FRONTEND_STATUS / $FRONTEND_ROLLOUT"
+            exit 1
+          fi
+
+          echo "backend=$BACKEND_PREVIOUS" >> "$GITHUB_OUTPUT"
+          echo "frontend=$FRONTEND_PREVIOUS" >> "$GITHUB_OUTPUT"
+
+          echo "Captured backend: $BACKEND_PREVIOUS"
+          echo "Captured frontend: $FRONTEND_PREVIOUS"
 
       - name: Login to Amazon ECR
         uses: aws-actions/amazon-ecr-login@v2
@@ -151,12 +229,13 @@ jobs:
           docker push \
             "$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$FRONTEND_REPOSITORY:$IMAGE_TAG"
 
-      - name: Retrieve current backend task definition
+      - name: Retrieve previous backend task definition
         run: |
           aws ecs describe-task-definition \
-            --task-definition "$BACKEND_TASK_FAMILY" \
+            --task-definition "${{ steps.previous.outputs.backend }}" \
             --query taskDefinition \
-            --output json > backend-task-definition.json
+            --output json \
+            --no-cli-pager > backend-task-definition.json
 
           jq 'del(
             .taskDefinitionArn,
@@ -169,7 +248,7 @@ jobs:
             .deregisteredAt
           )' backend-task-definition.json > backend-task-definition-clean.json
 
-      - name: Update backend image in task definition
+      - name: Prepare new backend task definition
         id: backend-task
         uses: aws-actions/amazon-ecs-render-task-definition@v1
         with:
@@ -177,20 +256,13 @@ jobs:
           container-name: backend
           image: ${{ env.AWS_ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com/${{ env.BACKEND_REPOSITORY }}:${{ github.sha }}
 
-      - name: Deploy backend to ECS
-        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
-        with:
-          task-definition: ${{ steps.backend-task.outputs.task-definition }}
-          service: zero-touch-dev-backend
-          cluster: zero-touch-dev-cluster
-          wait-for-service-stability: true
-
-      - name: Retrieve current frontend task definition
+      - name: Retrieve previous frontend task definition
         run: |
           aws ecs describe-task-definition \
-            --task-definition "$FRONTEND_TASK_FAMILY" \
+            --task-definition "${{ steps.previous.outputs.frontend }}" \
             --query taskDefinition \
-            --output json > frontend-task-definition.json
+            --output json \
+            --no-cli-pager > frontend-task-definition.json
 
           jq 'del(
             .taskDefinitionArn,
@@ -203,7 +275,7 @@ jobs:
             .deregisteredAt
           )' frontend-task-definition.json > frontend-task-definition-clean.json
 
-      - name: Update frontend image in task definition
+      - name: Prepare new frontend task definition
         id: frontend-task
         uses: aws-actions/amazon-ecs-render-task-definition@v1
         with:
@@ -211,18 +283,35 @@ jobs:
           container-name: frontend
           image: ${{ env.AWS_ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com/${{ env.FRONTEND_REPOSITORY }}:${{ github.sha }}
 
-      - name: Deploy frontend to ECS
-        uses: aws-actions/amazon-ecs-deploy-task-definition@v2
-        with:
-          task-definition: ${{ steps.frontend-task.outputs.task-definition }}
-          service: zero-touch-dev-frontend
-          cluster: zero-touch-dev-cluster
-          wait-for-service-stability: true
+      - name: Deploy and monitor both ECS services
+        shell: bash
+        run: |
+          set -euo pipefail
 
-      - name: Verify ECS deployments
+          chmod +x .github/scripts/deploy-dev.sh
+
+          bash .github/scripts/deploy-dev.sh \
+            "${{ steps.previous.outputs.backend }}" \
+            "${{ steps.previous.outputs.frontend }}" \
+            "${{ steps.backend-task.outputs.task-definition }}" \
+            "${{ steps.frontend-task.outputs.task-definition }}"
+
+      - name: Verify final ECS service state
+        if: always() && steps.aws-credentials.outcome == 'success'
+        continue-on-error: true
         run: |
           aws ecs describe-services \
             --cluster "$ECS_CLUSTER" \
             --services "$BACKEND_SERVICE" "$FRONTEND_SERVICE" \
-            --query 'services[*].{Name:serviceName,Status:status,Running:runningCount,Desired:desiredCount,TaskDefinition:taskDefinition}' \
+            --region "$AWS_REGION" \
+            --query 'services[*].{
+              Name:serviceName,
+              Status:status,
+              Running:runningCount,
+              Desired:desiredCount,
+              Pending:pendingCount,
+              TaskDefinition:taskDefinition,
+              PrimaryRollout:deployments[?status==`PRIMARY`].rolloutState | [0]
+            }' \
+            --no-cli-pager \
             --output table
