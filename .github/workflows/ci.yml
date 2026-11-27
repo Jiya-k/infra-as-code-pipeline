@@ -207,30 +207,83 @@ jobs:
         uses: aws-actions/amazon-ecr-login@v2
 
       - name: Build and push backend image
+        shell: bash
         env:
           IMAGE_TAG: ${{ github.sha }}
         run: |
-          docker build \
-            -t "$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$BACKEND_REPOSITORY:$IMAGE_TAG" \
-            ./backend
+          set -euo pipefail
 
-          docker push \
-            "$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$BACKEND_REPOSITORY:$IMAGE_TAG"
+          IMAGE_URI="$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$BACKEND_REPOSITORY:$IMAGE_TAG"
+
+          set +e
+          IMAGE_CHECK=$(aws ecr describe-images \
+            --repository-name "$BACKEND_REPOSITORY" \
+            --image-ids "imageTag=$IMAGE_TAG" \
+            --region "$AWS_REGION" \
+            --no-cli-pager 2>&1)
+          IMAGE_CHECK_EXIT=$?
+          set -e
+
+          if [[ "$IMAGE_CHECK_EXIT" -eq 0 ]]; then
+            echo "Backend image already exists. Reusing: $IMAGE_URI"
+
+          elif grep -q "ImageNotFoundException" <<< "$IMAGE_CHECK"; then
+            echo "Backend image not found. Building and pushing..."
+
+            docker build \
+              -t "$IMAGE_URI" \
+              ./backend
+
+            docker push "$IMAGE_URI"
+
+          else
+            echo "ERROR: Unable to verify backend image in ECR."
+            echo "$IMAGE_CHECK"
+            exit 1
+          fi
 
       - name: Build and push frontend image
+        shell: bash
         env:
           IMAGE_TAG: ${{ github.sha }}
         run: |
-          docker build \
-            --build-arg VITE_API_BASE_URL=/api/v1 \
-            -t "$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$FRONTEND_REPOSITORY:$IMAGE_TAG" \
-            ./frontend
+          set -euo pipefail
 
-          docker push \
-            "$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$FRONTEND_REPOSITORY:$IMAGE_TAG"
+          IMAGE_URI="$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$FRONTEND_REPOSITORY:$IMAGE_TAG"
+
+          set +e
+          IMAGE_CHECK=$(aws ecr describe-images \
+            --repository-name "$FRONTEND_REPOSITORY" \
+            --image-ids "imageTag=$IMAGE_TAG" \
+            --region "$AWS_REGION" \
+            --no-cli-pager 2>&1)
+          IMAGE_CHECK_EXIT=$?
+          set -e
+
+          if [[ "$IMAGE_CHECK_EXIT" -eq 0 ]]; then
+            echo "Frontend image already exists. Reusing: $IMAGE_URI"
+
+          elif grep -q "ImageNotFoundException" <<< "$IMAGE_CHECK"; then
+            echo "Frontend image not found. Building and pushing..."
+
+            docker build \
+              --build-arg VITE_API_BASE_URL=/api/v1 \
+              -t "$IMAGE_URI" \
+              ./frontend
+
+            docker push "$IMAGE_URI"
+
+          else
+            echo "ERROR: Unable to verify frontend image in ECR."
+            echo "$IMAGE_CHECK"
+            exit 1
+          fi
 
       - name: Retrieve previous backend task definition
+        shell: bash
         run: |
+          set -euo pipefail
+
           aws ecs describe-task-definition \
             --task-definition "${{ steps.previous.outputs.backend }}" \
             --query taskDefinition \
@@ -257,7 +310,10 @@ jobs:
           image: ${{ env.AWS_ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com/${{ env.BACKEND_REPOSITORY }}:${{ github.sha }}
 
       - name: Retrieve previous frontend task definition
+        shell: bash
         run: |
+          set -euo pipefail
+
           aws ecs describe-task-definition \
             --task-definition "${{ steps.previous.outputs.frontend }}" \
             --query taskDefinition \
@@ -299,6 +355,7 @@ jobs:
       - name: Verify final ECS service state
         if: always() && steps.aws-credentials.outcome == 'success'
         continue-on-error: true
+        shell: bash
         run: |
           aws ecs describe-services \
             --cluster "$ECS_CLUSTER" \
