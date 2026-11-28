@@ -3,7 +3,8 @@ module "networking" {
 
   project_name = "zero-touch"
   environment  = terraform.workspace
-  vpc_cidr     = "10.0.0.0/16"
+  vpc_cidr     = var.vpc_cidr
+  subnet_cidrs = var.subnet_cidrs
 }
 
 module "security" {

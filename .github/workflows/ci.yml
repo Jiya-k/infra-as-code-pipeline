@@ -8,13 +8,27 @@ on:
   pull_request:
     branches:
       - main
+    types:
+      - opened
+      - synchronize
+      - reopened
 
   workflow_dispatch:
 
 permissions:
   contents: read
 
+env:
+  AWS_REGION: ap-south-1
+  AWS_ACCOUNT_ID: "628270103512"
+  AWS_DEPLOY_ROLE: arn:aws:iam::628270103512:role/ZeroTouch-GitHubActions-Deploy
+
 jobs:
+
+  # --------------------------------------------------
+  # 1. BACKEND TESTS
+  # --------------------------------------------------
+
   backend-tests:
     name: Backend Tests
     runs-on: ubuntu-latest
@@ -43,6 +57,10 @@ jobs:
           JWT_SECRET_KEY: ci-test-jwt-secret
         run: pytest -v
 
+  # --------------------------------------------------
+  # 2. FRONTEND BUILD
+  # --------------------------------------------------
+
   frontend-build:
     name: Frontend Build
     runs-on: ubuntu-latest
@@ -66,9 +84,13 @@ jobs:
         run: npm ci
 
       - name: Build React application
-        run: npm run build
         env:
           VITE_API_BASE_URL: /api/v1
+        run: npm run build
+
+  # --------------------------------------------------
+  # 3. TERRAFORM VALIDATION AND TFLINT
+  # --------------------------------------------------
 
   terraform-validation:
     name: Terraform Validation
@@ -92,8 +114,28 @@ jobs:
       - name: Validate Terraform configuration
         run: terraform -chdir=terraform validate
 
-  deploy-dev:
-    name: Build, Push and Deploy to AWS ECS
+      - name: Set up TFLint
+        uses: terraform-linters/setup-tflint@v4
+        with:
+          tflint_version: latest
+
+      - name: Initialize TFLint
+        run: tflint --init
+
+      - name: Run TFLint
+        run: tflint --recursive
+
+  # --------------------------------------------------
+  # 4. ENVIRONMENT DEPLOYMENTS
+  #
+  # PR to main       -> staging
+  # Push to main     -> dev
+  # Production       -> dev + production, only when ready
+  # Manual dispatch  -> dev
+  # --------------------------------------------------
+
+  deploy:
+    name: Deploy to ${{ matrix.environment }}
     runs-on: ubuntu-latest
 
     needs:
@@ -101,35 +143,102 @@ jobs:
       - frontend-build
       - terraform-validation
 
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    # Do not deploy code from forked pull requests.
+    if: >-
+      ${{
+        github.event_name != 'pull_request' ||
+        github.event.pull_request.head.repo.full_name == github.repository
+      }}
+
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: ${{ github.event_name == 'pull_request' && fromJSON('["staging"]') || github.event_name == 'push' && (vars.PRODUCTION_READY == 'true' && fromJSON('["dev","production"]') || fromJSON('["dev"]')) || fromJSON('["dev"]') }}
+
+    # Production pauses here for reviewer approval.
+    environment:
+      name: ${{ matrix.environment }}
 
     concurrency:
-      group: zero-touch-dev-deployment
+      group: zero-touch-${{ matrix.environment }}-deployment
       cancel-in-progress: false
 
     permissions:
       contents: read
       id-token: write
 
-    env:
-      AWS_REGION: ap-south-1
-      AWS_ACCOUNT_ID: "628270103512"
-      ECS_CLUSTER: zero-touch-dev-cluster
-      BACKEND_REPOSITORY: zero-touch-dev-backend
-      FRONTEND_REPOSITORY: zero-touch-dev-frontend
-      BACKEND_SERVICE: zero-touch-dev-backend
-      FRONTEND_SERVICE: zero-touch-dev-frontend
-
     steps:
+
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      # --------------------------------------------------
+      # SELECT ENVIRONMENT-SPECIFIC AWS RESOURCES
+      # --------------------------------------------------
+
+      - name: Configure deployment environment
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          case "${{ matrix.environment }}" in
+
+            dev)
+              CLUSTER="zero-touch-dev-cluster"
+              BACKEND_SERVICE="zero-touch-dev-backend"
+              FRONTEND_SERVICE="zero-touch-dev-frontend"
+              BACKEND_REPOSITORY="zero-touch-dev-backend"
+              FRONTEND_REPOSITORY="zero-touch-dev-frontend"
+              ;;
+
+            staging)
+              CLUSTER="zero-touch-staging-cluster"
+              BACKEND_SERVICE="zero-touch-staging-backend"
+              FRONTEND_SERVICE="zero-touch-staging-frontend"
+              BACKEND_REPOSITORY="zero-touch-staging-backend"
+              FRONTEND_REPOSITORY="zero-touch-staging-frontend"
+              ;;
+
+            production)
+              CLUSTER="zero-touch-production-cluster"
+              BACKEND_SERVICE="zero-touch-production-backend"
+              FRONTEND_SERVICE="zero-touch-production-frontend"
+              BACKEND_REPOSITORY="zero-touch-production-backend"
+              FRONTEND_REPOSITORY="zero-touch-production-frontend"
+              ;;
+
+            *)
+              echo "Unknown deployment environment"
+              exit 1
+              ;;
+          esac
+
+          {
+            echo "DEPLOY_ENV=${{ matrix.environment }}"
+            echo "ECS_CLUSTER=$CLUSTER"
+            echo "BACKEND_SERVICE=$BACKEND_SERVICE"
+            echo "FRONTEND_SERVICE=$FRONTEND_SERVICE"
+            echo "BACKEND_REPOSITORY=$BACKEND_REPOSITORY"
+            echo "FRONTEND_REPOSITORY=$FRONTEND_REPOSITORY"
+          } >> "$GITHUB_ENV"
+
+      # --------------------------------------------------
+      # AWS OIDC AUTHENTICATION
+      # --------------------------------------------------
 
       - name: Configure AWS credentials using GitHub OIDC
         id: aws-credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: arn:aws:iam::628270103512:role/ZeroTouch-GitHubActions-Deploy
-          aws-region: ap-south-1
+          role-to-assume: ${{ env.AWS_DEPLOY_ROLE }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Verify AWS identity
+        run: aws sts get-caller-identity
+
+      # --------------------------------------------------
+      # CAPTURE PREVIOUS TASK DEFINITIONS
+      # --------------------------------------------------
 
       - name: Capture previous ECS task definitions
         id: previous
@@ -137,147 +246,140 @@ jobs:
         run: |
           set -euo pipefail
 
-          BACKEND_STATUS=$(aws ecs describe-services \
+          aws ecs describe-services \
             --cluster "$ECS_CLUSTER" \
-            --services "$BACKEND_SERVICE" \
+            --services "$BACKEND_SERVICE" "$FRONTEND_SERVICE" \
             --region "$AWS_REGION" \
-            --query 'services[0].status' \
-            --output text \
-            --no-cli-pager)
+            --output json > services.json
 
-          FRONTEND_STATUS=$(aws ecs describe-services \
-            --cluster "$ECS_CLUSTER" \
-            --services "$FRONTEND_SERVICE" \
-            --region "$AWS_REGION" \
-            --query 'services[0].status' \
-            --output text \
-            --no-cli-pager)
+          BACKEND_STATUS=$(jq -r \
+            '.services[] | select(.serviceName == env.BACKEND_SERVICE) | .status' \
+            services.json)
 
-          BACKEND_PREVIOUS=$(aws ecs describe-services \
-            --cluster "$ECS_CLUSTER" \
-            --services "$BACKEND_SERVICE" \
-            --region "$AWS_REGION" \
-            --query 'services[0].taskDefinition' \
-            --output text \
-            --no-cli-pager)
+          FRONTEND_STATUS=$(jq -r \
+            '.services[] | select(.serviceName == env.FRONTEND_SERVICE) | .status' \
+            services.json)
 
-          FRONTEND_PREVIOUS=$(aws ecs describe-services \
-            --cluster "$ECS_CLUSTER" \
-            --services "$FRONTEND_SERVICE" \
-            --region "$AWS_REGION" \
-            --query 'services[0].taskDefinition' \
-            --output text \
-            --no-cli-pager)
+          BACKEND_PREVIOUS=$(jq -r \
+            '.services[] | select(.serviceName == env.BACKEND_SERVICE) | .taskDefinition' \
+            services.json)
 
-          BACKEND_ROLLOUT=$(aws ecs describe-services \
-            --cluster "$ECS_CLUSTER" \
-            --services "$BACKEND_SERVICE" \
-            --region "$AWS_REGION" \
-            --query "services[0].deployments[?status=='PRIMARY'].rolloutState | [0]" \
-            --output text \
-            --no-cli-pager)
+          FRONTEND_PREVIOUS=$(jq -r \
+            '.services[] | select(.serviceName == env.FRONTEND_SERVICE) | .taskDefinition' \
+            services.json)
 
-          FRONTEND_ROLLOUT=$(aws ecs describe-services \
-            --cluster "$ECS_CLUSTER" \
-            --services "$FRONTEND_SERVICE" \
-            --region "$AWS_REGION" \
-            --query "services[0].deployments[?status=='PRIMARY'].rolloutState | [0]" \
-            --output text \
-            --no-cli-pager)
+          BACKEND_ROLLOUT=$(jq -r \
+            '.services[] | select(.serviceName == env.BACKEND_SERVICE) | .deployments[] | select(.status == "PRIMARY") | .rolloutState' \
+            services.json)
+
+          FRONTEND_ROLLOUT=$(jq -r \
+            '.services[] | select(.serviceName == env.FRONTEND_SERVICE) | .deployments[] | select(.status == "PRIMARY") | .rolloutState' \
+            services.json)
 
           if [[ "$BACKEND_STATUS" != "ACTIVE" ||
                 "$FRONTEND_STATUS" != "ACTIVE" ||
                 "$BACKEND_ROLLOUT" != "COMPLETED" ||
                 "$FRONTEND_ROLLOUT" != "COMPLETED" ||
-                "$BACKEND_PREVIOUS" == "None" ||
-                "$FRONTEND_PREVIOUS" == "None" ]]; then
-            echo "ERROR: Existing ECS deployments are not stable."
-            echo "Backend: $BACKEND_STATUS / $BACKEND_ROLLOUT"
-            echo "Frontend: $FRONTEND_STATUS / $FRONTEND_ROLLOUT"
+                "$BACKEND_PREVIOUS" == "null" ||
+                "$FRONTEND_PREVIOUS" == "null" ]]; then
+            echo "Existing ECS deployments are not stable."
             exit 1
           fi
 
           echo "backend=$BACKEND_PREVIOUS" >> "$GITHUB_OUTPUT"
           echo "frontend=$FRONTEND_PREVIOUS" >> "$GITHUB_OUTPUT"
 
-          echo "Captured backend: $BACKEND_PREVIOUS"
-          echo "Captured frontend: $FRONTEND_PREVIOUS"
+      # --------------------------------------------------
+      # DISCOVER ENVIRONMENT-SPECIFIC ALB TARGET GROUPS
+      # --------------------------------------------------
+
+      - name: Discover ALB target groups
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BACKEND_TG=$(aws elbv2 describe-target-groups \
+            --names "zt-${DEPLOY_ENV}-backend" \
+            --region "$AWS_REGION" \
+            --query 'TargetGroups[0].TargetGroupArn' \
+            --output text)
+
+          FRONTEND_TG=$(aws elbv2 describe-target-groups \
+            --names "zt-${DEPLOY_ENV}-frontend" \
+            --region "$AWS_REGION" \
+            --query 'TargetGroups[0].TargetGroupArn' \
+            --output text)
+
+          if [[ "$BACKEND_TG" == "None" || "$FRONTEND_TG" == "None" ]]; then
+            echo "Required ALB target groups were not found."
+            exit 1
+          fi
+
+          {
+            echo "BACKEND_TG=$BACKEND_TG"
+            echo "FRONTEND_TG=$FRONTEND_TG"
+          } >> "$GITHUB_ENV"
+
+      # --------------------------------------------------
+      # ECR AUTHENTICATION
+      # --------------------------------------------------
 
       - name: Login to Amazon ECR
         uses: aws-actions/amazon-ecr-login@v2
 
+      # --------------------------------------------------
+      # BACKEND IMAGE
+      # --------------------------------------------------
+
       - name: Build and push backend image
         shell: bash
-        env:
-          IMAGE_TAG: ${{ github.sha }}
         run: |
           set -euo pipefail
 
-          IMAGE_URI="$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$BACKEND_REPOSITORY:$IMAGE_TAG"
+          IMAGE_URI="$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$BACKEND_REPOSITORY:${GITHUB_SHA}"
 
-          set +e
-          IMAGE_CHECK=$(aws ecr describe-images \
+          if aws ecr describe-images \
             --repository-name "$BACKEND_REPOSITORY" \
-            --image-ids "imageTag=$IMAGE_TAG" \
-            --region "$AWS_REGION" \
-            --no-cli-pager 2>&1)
-          IMAGE_CHECK_EXIT=$?
-          set -e
+            --image-ids "imageTag=${GITHUB_SHA}" \
+            --region "$AWS_REGION" >/dev/null 2>&1; then
 
-          if [[ "$IMAGE_CHECK_EXIT" -eq 0 ]]; then
-            echo "Backend image already exists. Reusing: $IMAGE_URI"
-
-          elif grep -q "ImageNotFoundException" <<< "$IMAGE_CHECK"; then
-            echo "Backend image not found. Building and pushing..."
-
-            docker build \
-              -t "$IMAGE_URI" \
-              ./backend
-
-            docker push "$IMAGE_URI"
+            echo "Backend image already exists. Reusing it."
 
           else
-            echo "ERROR: Unable to verify backend image in ECR."
-            echo "$IMAGE_CHECK"
-            exit 1
+            docker build -t "$IMAGE_URI" ./backend
+            docker push "$IMAGE_URI"
           fi
+
+      # --------------------------------------------------
+      # FRONTEND IMAGE
+      # --------------------------------------------------
 
       - name: Build and push frontend image
         shell: bash
-        env:
-          IMAGE_TAG: ${{ github.sha }}
         run: |
           set -euo pipefail
 
-          IMAGE_URI="$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$FRONTEND_REPOSITORY:$IMAGE_TAG"
+          IMAGE_URI="$AWS_ACCOUNT_ID.dkr.ecr.$AWS_REGION.amazonaws.com/$FRONTEND_REPOSITORY:${GITHUB_SHA}"
 
-          set +e
-          IMAGE_CHECK=$(aws ecr describe-images \
+          if aws ecr describe-images \
             --repository-name "$FRONTEND_REPOSITORY" \
-            --image-ids "imageTag=$IMAGE_TAG" \
-            --region "$AWS_REGION" \
-            --no-cli-pager 2>&1)
-          IMAGE_CHECK_EXIT=$?
-          set -e
+            --image-ids "imageTag=${GITHUB_SHA}" \
+            --region "$AWS_REGION" >/dev/null 2>&1; then
 
-          if [[ "$IMAGE_CHECK_EXIT" -eq 0 ]]; then
-            echo "Frontend image already exists. Reusing: $IMAGE_URI"
+            echo "Frontend image already exists. Reusing it."
 
-          elif grep -q "ImageNotFoundException" <<< "$IMAGE_CHECK"; then
-            echo "Frontend image not found. Building and pushing..."
-
+          else
             docker build \
               --build-arg VITE_API_BASE_URL=/api/v1 \
               -t "$IMAGE_URI" \
               ./frontend
 
             docker push "$IMAGE_URI"
-
-          else
-            echo "ERROR: Unable to verify frontend image in ECR."
-            echo "$IMAGE_CHECK"
-            exit 1
           fi
+
+      # --------------------------------------------------
+      # PREPARE BACKEND TASK DEFINITION
+      # --------------------------------------------------
 
       - name: Retrieve previous backend task definition
         shell: bash
@@ -288,7 +390,7 @@ jobs:
             --task-definition "${{ steps.previous.outputs.backend }}" \
             --query taskDefinition \
             --output json \
-            --no-cli-pager > backend-task-definition.json
+            --region "$AWS_REGION" > backend-task-definition.json
 
           jq 'del(
             .taskDefinitionArn,
@@ -301,13 +403,17 @@ jobs:
             .deregisteredAt
           )' backend-task-definition.json > backend-task-definition-clean.json
 
-      - name: Prepare new backend task definition
+      - name: Render backend task definition
         id: backend-task
         uses: aws-actions/amazon-ecs-render-task-definition@v1
         with:
           task-definition: backend-task-definition-clean.json
           container-name: backend
           image: ${{ env.AWS_ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com/${{ env.BACKEND_REPOSITORY }}:${{ github.sha }}
+
+      # --------------------------------------------------
+      # PREPARE FRONTEND TASK DEFINITION
+      # --------------------------------------------------
 
       - name: Retrieve previous frontend task definition
         shell: bash
@@ -318,7 +424,7 @@ jobs:
             --task-definition "${{ steps.previous.outputs.frontend }}" \
             --query taskDefinition \
             --output json \
-            --no-cli-pager > frontend-task-definition.json
+            --region "$AWS_REGION" > frontend-task-definition.json
 
           jq 'del(
             .taskDefinitionArn,
@@ -331,7 +437,7 @@ jobs:
             .deregisteredAt
           )' frontend-task-definition.json > frontend-task-definition-clean.json
 
-      - name: Prepare new frontend task definition
+      - name: Render frontend task definition
         id: frontend-task
         uses: aws-actions/amazon-ecs-render-task-definition@v1
         with:
@@ -339,7 +445,11 @@ jobs:
           container-name: frontend
           image: ${{ env.AWS_ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com/${{ env.FRONTEND_REPOSITORY }}:${{ github.sha }}
 
-      - name: Deploy and monitor both ECS services
+      # --------------------------------------------------
+      # DEPLOY AND AUTOMATIC ROLLBACK
+      # --------------------------------------------------
+
+      - name: Deploy and monitor ECS services
         shell: bash
         run: |
           set -euo pipefail
@@ -351,6 +461,10 @@ jobs:
             "${{ steps.previous.outputs.frontend }}" \
             "${{ steps.backend-task.outputs.task-definition }}" \
             "${{ steps.frontend-task.outputs.task-definition }}"
+
+      # --------------------------------------------------
+      # FINAL DEPLOYMENT VERIFICATION
+      # --------------------------------------------------
 
       - name: Verify final ECS service state
         if: always() && steps.aws-credentials.outcome == 'success'
@@ -370,5 +484,6 @@ jobs:
               TaskDefinition:taskDefinition,
               PrimaryRollout:deployments[?status==`PRIMARY`].rolloutState | [0]
             }' \
-            --no-cli-pager \
             --output table
+
+          echo "Deployment environment: $DEPLOY_ENV"

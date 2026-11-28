@@ -1,3 +1,13 @@
+terraform {
+  required_version = ">= 1.10.0"
+
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 6.0"
+    }
+  }
+}
 data "aws_availability_zones" "available" {
   state = "available"
 }
@@ -11,32 +21,37 @@ locals {
 
   subnets = {
     public_1 = {
-      cidr = "10.0.1.0/24"
+      cidr = var.subnet_cidrs["public_1"]
       az   = local.availability_zones[0]
       type = "public"
     }
+
     public_2 = {
-      cidr = "10.0.2.0/24"
+      cidr = var.subnet_cidrs["public_2"]
       az   = local.availability_zones[1]
       type = "public"
     }
+
     app_1 = {
-      cidr = "10.0.11.0/24"
+      cidr = var.subnet_cidrs["app_1"]
       az   = local.availability_zones[0]
       type = "app"
     }
+
     app_2 = {
-      cidr = "10.0.12.0/24"
+      cidr = var.subnet_cidrs["app_2"]
       az   = local.availability_zones[1]
       type = "app"
     }
+
     db_1 = {
-      cidr = "10.0.21.0/24"
+      cidr = var.subnet_cidrs["db_1"]
       az   = local.availability_zones[0]
       type = "db"
     }
+
     db_2 = {
-      cidr = "10.0.22.0/24"
+      cidr = var.subnet_cidrs["db_2"]
       az   = local.availability_zones[1]
       type = "db"
     }

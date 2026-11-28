@@ -1,3 +1,13 @@
+terraform {
+  required_version = ">= 1.10.0"
+
+  required_providers {
+    aws = {
+      source  = "hashicorp/aws"
+      version = "~> 6.0"
+    }
+  }
+}
 resource "aws_ecr_repository" "frontend" {
   name                 = "${var.project_name}-${var.environment}-frontend"
   image_tag_mutability = "IMMUTABLE"
@@ -247,6 +257,15 @@ resource "aws_ecs_service" "frontend" {
   deployment_minimum_healthy_percent = 100
   deployment_maximum_percent         = 200
 
+  deployment_circuit_breaker {
+    enable   = true
+    rollback = true
+  }
+
+  lifecycle {
+    ignore_changes = [task_definition]
+  }
+
   network_configuration {
     subnets          = var.app_subnet_ids
     security_groups  = [var.frontend_security_group_id]
@@ -271,6 +290,15 @@ resource "aws_ecs_service" "backend" {
 
   deployment_minimum_healthy_percent = 100
   deployment_maximum_percent         = 200
+
+  deployment_circuit_breaker {
+    enable   = true
+    rollback = true
+  }
+
+  lifecycle {
+    ignore_changes = [task_definition]
+  }
 
   network_configuration {
     subnets          = var.app_subnet_ids
@@ -313,6 +341,7 @@ resource "aws_appautoscaling_policy" "frontend_cpu" {
     }
   }
 }
+
 
 # Backend autoscaling
 resource "aws_appautoscaling_target" "backend" {

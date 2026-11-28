@@ -14,3 +14,22 @@ variable "vpc_cidr" {
   type        = string
   default     = "10.0.0.0/16"
 }
+
+variable "subnet_cidrs" {
+  description = "CIDR blocks for public, application, and database subnets"
+  type        = map(string)
+
+  validation {
+    condition = alltrue([
+      for key in [
+        "public_1",
+        "public_2",
+        "app_1",
+        "app_2",
+        "db_1",
+        "db_2"
+      ] : contains(keys(var.subnet_cidrs), key)
+    ])
+    error_message = "All six subnet CIDRs must be provided."
+  }
+}
